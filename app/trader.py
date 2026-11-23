@@ -1834,6 +1834,98 @@ def rebalance_portfolio(client, config):
 # SCANNER-BASIERTES TRADING (v2 mit allen Filtern)
 # ============================================================
 
+_E6_KAUF_AKTIONEN = ("SCANNER_BUY", "BUY", "MANUAL_BUY", "OPEN", "M2A_NACHKAUF")
+_E6_CLOSE_MUSTER = ("CLOSE", "SELL", "STOP", "TRAIL", "COVER")
+
+
+def _einstandspreis(trade_history, position_id):
+    """Durchschnittlicher Kaufpreis der laufenden Position (Kaeufe + Nachkaeufe
+    nach dem letzten Close dieser conId; R-A23-Logik gegen conId-Wiederverwendung).
+    None, wenn keine gefuellte Menge bekannt ist."""
+    menge, summe = 0.0, 0.0
+    for e in trade_history or []:
+        if not isinstance(e, dict) or str(e.get("position_id")) != str(position_id):
+            continue
+        aktion = str(e.get("action") or "").upper()
+        if "FAILED" in aktion or str(e.get("status", "")).lower() == "close_failed":
+            continue
+        if aktion not in _E6_KAUF_AKTIONEN and any(m in aktion for m in _E6_CLOSE_MUSTER):
+            menge, summe = 0.0, 0.0
+            continue
+        if aktion in _E6_KAUF_AKTIONEN and str(e.get("status", "")).lower() in (
+                "executed", "partial", "filled"):
+            q, p = e.get("filled_qty"), e.get("avg_fill_price")
+            if q and p:
+                menge += float(q)
+                summe += float(q) * float(p)
+    return summe / menge if menge > 0 else None
+
+
+def _buche_e6_fuellungen(client, trade_history=None):
+    """R-B76 (23.11.2026): E6-Verkaeufe, die IBKR selbst ausgefuehrt hat, als
+    E6_STOP_CLOSE in die Handelshistorie buchen — einmal je Order, doppelt-
+    sicher ueber die execIds. Anlass: HUBG 20.11. (400 @ 22.53, -6'032 USD)
+    fehlte in der Historie und damit in der M2a-Monatsmessung (R-B71).
+    Meldet den Verkauf einmal per Pushover (seltenes, echtes Ereignis)."""
+    from datetime import datetime as _dt
+    try:
+        from app.ibkr_client import _CATASTROPHIC_ORDER_REF as _E6_REF
+    except Exception:
+        _E6_REF = "E6_CATASTROPHIC"
+    if not hasattr(client, "_get_ib"):
+        return []
+    ib = client._get_ib()
+    hist = trade_history if trade_history is not None else (
+        load_json("trade_history.json") or [])
+    gebucht = {eid for t in hist if isinstance(t, dict)
+               for eid in (t.get("exec_ids") or [])}
+    gruppen = {}
+    for f in (ib.fills() or []):
+        ex = getattr(f, "execution", None)
+        if (ex is None or getattr(ex, "orderRef", "") != _E6_REF
+                or getattr(ex, "side", "") != "SLD" or ex.execId in gebucht):
+            continue
+        gruppen.setdefault((f.contract.conId, ex.orderId), []).append(f)
+    out = []
+    for (cid, oid), fs in gruppen.items():
+        menge = sum(float(f.execution.shares) for f in fs)
+        if menge <= 0:
+            continue
+        preis = sum(float(f.execution.shares) * float(f.execution.price) for f in fs) / menge
+        einstand = _einstandspreis(hist, cid)
+        pnl = (preis - einstand) * menge if einstand else None
+        zeit = max(f.execution.time for f in fs)
+        try:
+            ts = zeit.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+        except Exception:
+            ts = _dt.now().isoformat(timespec="seconds")
+        sym = getattr(fs[0].contract, "symbol", "?")
+        entry = {
+            "timestamp": ts, "action": "E6_STOP_CLOSE", "symbol": sym,
+            "instrument_id": cid, "position_id": str(cid), "status": "executed",
+            "ibkr_status_raw": "Filled", "order_id": str(oid),
+            "filled_qty": int(menge) if menge.is_integer() else menge,
+            "avg_fill_price": round(preis, 4),
+            "pnl_usd": round(pnl, 2) if pnl is not None else None,
+            "pnl_pct": round((preis / einstand - 1) * 100, 2) if einstand else None,
+            "exec_ids": sorted(f.execution.execId for f in fs),
+        }
+        save_trade(entry)
+        out.append(entry)
+        log.warning(f"E6-NOTFALL-STOPP ausgefuehrt: {sym} {menge:.0f} @ {preis:.2f} "
+                    f"(P/L {entry['pnl_usd']} USD) — in Historie gebucht")
+        try:
+            from app.alerts import send_alert
+            pnl_txt = (f", Ergebnis {entry['pnl_usd']:+,.0f} USD ({entry['pnl_pct']:+.1f}%)"
+                       if entry["pnl_usd"] is not None else "")
+            send_alert(f"Notfall-Stopp ausgeloest: {sym} {menge:.0f} Aktien zu "
+                       f"{preis:.2f} USD verkauft{pnl_txt}. So vorgesehen (Regelwerk E6).",
+                       level="INFO")
+        except Exception:
+            pass
+    return out
+
+
 def _kauf_kandidaten(buy_candidates, n_plan, m2a):
     """R-B73 (02.11.2026): (Plan-Top-N, Iterationsliste) fuer die Kauf-Schleife.
 
@@ -3300,6 +3392,13 @@ def run_trading_cycle():
 
     # 6. Stop-Loss / Take-Profit
     check_stop_loss_take_profit(client, config)
+
+    # R-B76: Verkaeufe, die IBKR selbst ueber den E6-Notfall-Stopp ausgefuehrt
+    # hat, in die Handelshistorie buchen (sonst fehlen sie in der Messung).
+    try:
+        _buche_e6_fuellungen(client)
+    except Exception as e:
+        log.warning(f"E6-Fuellungen buchen fehlgeschlagen (non-fatal): {e!r}")
 
     # R-B11/E6: Broker-seitige Catastrophic-Stops aufraeumen (Orphans nach Closes
     # canceln, nach Partial-Close verkleinern). Dark-ship: no-op solange
